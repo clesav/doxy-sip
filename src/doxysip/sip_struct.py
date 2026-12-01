@@ -19,6 +19,8 @@ from sipbuild.generator import parse, resolve
 from sipbuild.exceptions import UserException
 from sphinx.domains.python import py_sig_re
 
+if SIP_VERSION < 0x061000: #v6.16.0
+    from sipbuild.generator.specification import PyQtMethodSpecifier
 
 
 class SIP_Constructor:
@@ -38,6 +40,9 @@ class SIP_Constructor:
             self.is_default = arg.is_const and arg.is_reference and arg.definition is klass
         else:
             self.is_default = False
+
+        if SIP_VERSION >= 0x061100: #v6.17.0
+            self.kw_args = ctor.kw_args
 
 
     def py_declaration(self):
@@ -69,6 +74,9 @@ class SIP_Overload:
         self.py_signature = ovr.py_signature
         self.docstring = ovr.docstring
         self.has_method_code = ovr.method_code is not None
+
+        if SIP_VERSION >= 0x061100: #v6.17.0
+            self.kw_args = ovr.kw_args
 
 
     def py_declaration(self):
@@ -129,7 +137,8 @@ class SIP_Callable:
         for overload in klass.overloads:
             if overload.access_specifier is AccessSpecifier.PRIVATE: continue
             if overload.common is not member: continue
-            if overload.pyqt_method_specifier is PyQtMethodSpecifier.SIGNAL: continue
+            if SIP_VERSION < 0x061000: #v6.16.0
+                if overload.pyqt_method_specifier is PyQtMethodSpecifier.SIGNAL: continue
 
             if is_eq_slot:
                 if not first_eq_slot: break
@@ -313,6 +322,37 @@ def get_fct_arg_signature(spec, cpp_signature):
     return ','.join(_fmt_argument_as_cpp_type(spec, arg) for arg in cpp_signature.args)
 
 
+if SIP_VERSION < 0x061100: #v6.17.0
+    def ctor_signature_as_doc(sip_spec, sip_klass, ctor):
+        return fmt_signature_as_type_hint(sip_spec,
+                                          ctor.py_signature,
+                                          need_self=False,
+                                          defined=None)
+
+    def ovr_signature_as_doc(sip_spec, sip_klass, overload):
+        return fmt_signature_as_type_hint(sip_spec,
+                                          overload.py_signature,
+                                          need_self=False,
+                                          defined=None)
+
+else:
+    def ctor_signature_as_doc(sip_spec, sip_klass, ctor):
+        return fmt_signature_as_type_hint(sip_spec,
+                                          ctor.py_signature,
+                                          ctor.kw_args,
+                                          need_self=False,
+                                          exclude_result=True,
+                                          scope=sip_klass)
+
+    def ovr_signature_as_doc(sip_spec, sip_klass, overload):
+        return fmt_signature_as_type_hint(sip_spec,
+                                          overload.py_signature,
+                                          overload.kw_args,
+                                          need_self=False,
+                                          exclude_result=False,
+                                          scope=sip_klass)
+
+
 def signature_as_result_type_hint(spec, py_signature):
     '''Returns the signature type hint for the result
     Snippet from sipbuild's fmt_signature_as_type_hint()'''
@@ -358,6 +398,52 @@ def signature_as_result_type_hint(spec, py_signature):
         return 'None'
 
 
+if SIP_VERSION < 0x061000: # v < 6.16.0
+    def _parse_spec(prj, bindings, sip_include_dirs):
+        # Parse the specification files
+        spec, modules, _ = parse(bindings.sip_file,
+                                 SIP_VERSION,
+                                 'UTF-8',
+                                 prj.target_abi,
+                                 bindings.tags,
+                                 bindings.disabled_features,
+                                 bindings.protected_is_public,
+                                 sip_include_dirs,
+                                 prj.sip_module)
+
+        # Resolve the types.
+        resolve(spec, modules)
+
+        return spec
+
+else: # v >= 6.16.0
+    class _ProjectClone:
+        _names_to_copy = [
+            'abi_version',
+            'sip_module',
+        ]
+
+        def __init__(self, prj):
+            for name in self._names_to_copy:
+                v = getattr(prj, name)
+                setattr(self, name, v)
+
+    if SIP_VERSION < 0x061100: #6.16.0 <= v < 6.17.0
+        def _parse_spec(prj, bindings, sip_include_dirs):
+            spec, modules, _ = parse(SIP_VERSION, bindings, sip_include_dirs)
+            resolve(spec, modules)
+            bindings.project = _ProjectClone(prj)
+            return spec
+    else:
+        def _parse_spec(prj, bindings, sip_include_dirs):
+            from sipbuild.generator.specification import Specification
+            spec = Specification(bindings)
+            modules, _ = parse(SIP_VERSION, spec, sip_include_dirs)
+            resolve(spec, modules)
+            bindings.project = _ProjectClone(prj)
+            return spec
+
+
 def get_sip_spec(data, sip_project_dir, sip_module_name):
     specs = data['sip_specs']
 
@@ -376,32 +462,23 @@ def get_sip_spec(data, sip_project_dir, sip_module_name):
         sys.argv = [__file__]
         try:
             prj = AbstractProject.bootstrap('doc')
+
+            # Get the list of directories to search for .sip files.
+            sip_include_dirs = list(prj.sip_include_dirs)
+            if prj.sip_module:
+                sip_include_dirs.append(prj.sip_files_dir)
+
+            for bindings in prj.bindings.values():
+                #Parse the specification files
+                spec = _parse_spec(prj, bindings, sip_include_dirs)
+
+                #Add the specification object to the cache
+                specs[spec.module.fq_py_name.name] = spec
+
+        #Restore the argument line and the CWD
         finally:
             os.chdir(oldcwd)
             sys.argv = old_argv
-
-        # Get the list of directories to search for .sip files.
-        sip_include_dirs = list(prj.sip_include_dirs)
-        if prj.sip_module:
-            sip_include_dirs.append(prj.sip_files_dir)
-
-        for bindings in prj.bindings.values():
-
-            sip_file_path = os.path.join(sip_project_dir, bindings.sip_file)
-            spec, modules, _ = parse(sip_file_path,
-                                     SIP_VERSION,
-                                     'UTF-8',
-                                     prj.target_abi,
-                                     bindings.tags,
-                                     bindings.disabled_features,
-                                     bindings.protected_is_public,
-                                     sip_include_dirs,
-                                     prj.sip_module)
-
-            # Resolve the types.
-            resolve(spec, modules)
-
-            specs[spec.module.fq_py_name.name] = spec
 
     #Check if the specification is already loaded, it should be in the cache
     spec = specs.get(sip_module_name, None)
