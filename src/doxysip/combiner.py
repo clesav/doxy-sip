@@ -253,10 +253,7 @@ def combine_constructors(sip_spec, sip_klass, dox_klass):
                                                  dox_ctor if tag != 'discard' else None,
                                                  ctor.docstring is not None)
 
-        arg_sig = sip_struct.fmt_signature_as_type_hint(sip_spec,
-                                                        ctor.py_signature,
-                                                        need_self=False,
-                                                        defined=None)
+        arg_sig = sip_struct.ctor_signature_as_doc(sip_spec, sip_klass, ctor)
         ctor_decl.signature = f'{klass_name}{arg_sig}'
         ctor_decl.default = ctor.is_default
         ctor_decl_list.append(ctor_decl)
@@ -264,7 +261,7 @@ def combine_constructors(sip_spec, sip_klass, dox_klass):
     return ctor_decl_list
 
 
-def combine_overload(sip_spec, overload, dox_klass):
+def combine_overload(sip_spec, sip_klass, overload, dox_klass):
 
     if overload.py_slot:
         sip_cpp_name = _py_slot_to_cpp_name(overload.py_name)
@@ -315,10 +312,7 @@ def combine_overload(sip_spec, overload, dox_klass):
     else:
         fct_decl.arguments = _combine_arguments(overload.py_signature, None, True)
 
-    arg_sig = sip_struct.fmt_signature_as_type_hint(sip_spec,
-                                                    overload.py_signature,
-                                                    need_self=False,
-                                                    defined=None)
+    arg_sig = sip_struct.ovr_signature_as_doc(sip_spec, sip_klass, overload)
     fct_decl.signature = f'{overload.py_name}{arg_sig}'
 
     return fct_decl
