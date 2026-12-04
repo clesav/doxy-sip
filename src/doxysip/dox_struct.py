@@ -6,7 +6,6 @@
 import os
 import weakref
 from xml.dom.minidom import Element, parse as xml_parse
-from sphinx.domains import Domain
 from sphinx.util import logging
 
 _LOGGER = logging.getLogger('dox_struct')

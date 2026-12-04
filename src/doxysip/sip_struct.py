@@ -10,8 +10,8 @@ from sipbuild.generator.outputs.formatters import (
     fmt_signature_as_type_hint, fmt_scoped_py_name)
 from sipbuild.generator.specification import (
     AccessSpecifier, ArgumentType, ArrayArgument, CachedName, ClassKey,
-    Docstring, EnumBaseType, PyQtMethodSpecifier, PySlot, Signature)
-from sipbuild.generator.python_slots import is_number_slot, reflected_slot
+    Docstring, EnumBaseType, PySlot, Signature)
+from sipbuild.generator.python_slots import is_number_slot
 from sipbuild.generator.scoped_name import STRIP_GLOBAL
 from sipbuild import AbstractProject
 from sipbuild.version import SIP_VERSION
@@ -45,16 +45,6 @@ class SIP_Constructor:
             self.kw_args = ctor.kw_args
 
 
-    def py_declaration(self):
-        arg_decl = fmt_signature_as_type_hint(self._spec,
-                                              self.py_signature,
-                                              need_self=True,
-                                              defined=None)
-
-        decl = f'__init__{arg_decl}'
-        return decl
-
-
 class SIP_Overload:
 
     def __init__(self, spec, ovr):
@@ -77,50 +67,6 @@ class SIP_Overload:
 
         if SIP_VERSION >= 0x061100: #v6.17.0
             self.kw_args = ovr.kw_args
-
-
-    def py_declaration(self):
-        if self.py_slot:
-            if self.py_slot in (PySlot.EQ, PySlot.NE):
-                arg_decl = '(self, other: object)'
-
-            elif is_number_slot(self.py_slot):
-                # Use the reflected name if appropriate.
-                if self.is_reflected:
-                    py_name = reflected_slot(self.py_slot)
-
-                # A global slot will still have both arguments so pick the relevant
-                # one.
-                py_signature = self.py_signature
-                if len(py_signature.args) > 1:
-                    if self.is_reflected:
-                        arg = py_signature.args[0]
-                    else:
-                        arg = py_signature.args[1]
-
-                    py_signature = Signature(args=[arg], result=py_signature.result)
-
-                arg_decl = fmt_signature_as_type_hint(self._spec,
-                                                  py_signature,
-                                                  need_self=True,
-                                                  defined=None)
-
-            else:
-                arg_decl = fmt_signature_as_type_hint(self._spec,
-                                                      self.py_signature,
-                                                      need_self=not self.is_static,
-                                                      defined=None)
-
-        else:
-
-            arg_decl = fmt_signature_as_type_hint(self._spec,
-                                                  self.py_signature,
-                                                  need_self=not self.is_static,
-                                                  defined=None)
-
-        decl = (f'{self.py_name}{arg_decl}')
-
-        return decl
 
 
 class SIP_Callable:

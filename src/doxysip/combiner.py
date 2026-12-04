@@ -3,59 +3,27 @@
 # Copyright (c) 2026 C. Savergne <csavergne@yahoo.com>
 
 import dataclasses
+import typing
+import enum
 
 from . import sip_struct
 from . import dox_struct
 
 
-def _get_dox_index(domain):
-    dox_dir = domain.env.app.config.sip_doxygen_project
-    dox_dir = os.path.abspath(dox_dir)
-
-    dox_index = domain.data['sip_dox_index']
-    if dox_index is None:
-        index_path = os.path.join(dox_dir, 'index.xml')
-        dox_index = xml_parse(index_path)
-        domain.data['sip_dox_index'] = dox_index
-
-    return dox_struct.DoxElement(dox_index.documentElement)
-
-
-def find_dox_for_sip_class(spec, domain, sip_klass):
-    dox_index = _get_dox_index(domain)
-
-    if sip_klass.scope is None:
-        for node in root.find_children('compound'):
-            if sip_klass.class_key is None:
-                if node.attr('kind') != 'namespace': continue
-            else:
-                if node.attr('kind') not in ('class', 'struct'): continue
-
-        sip_scoped_name = sip_klass.iface_file.fq_cpp_name
-
-
-        refid = node.attr('refid')
-        fn = os.path.join(dox_dir, refid + '.xml')
-        klass_xmldoc = xml_parse(fn)
-
-        element = DoxElement(klass_xmldoc.documentElement)
-        return element.find_child('compounddef')
-
-    return None
-
-
-def _find_dox_member_by_kind(dox_klass, kind, predicate=None):
+def _find_dox_member(dox_klass, /, kind=None, name=None, predicate=None):
     member = None
+    section = None
     if dox_klass is not None:
-        for m in dox_klass.getElementsByTagName('memberdef'):
-            if m.attr('kind') != kind: continue
-            if predicate is not None and not predicate(m): continue
-            #if member is not None:
-            #    raise ValueError('Multiple member match')
-            member = m
+        for s in dox_klass.getElementsByTagName('sectiondef'):
+            for m in s.getElementsByTagName('memberdef'):
+                if kind is not None and m.attr('kind') != kind: continue
+                if name is not None and m.child_text('name') != name: continue
+                if predicate is not None and not predicate(m): continue
+                member = m
+                if s.attr('kind') == 'user-defined' and s.child_text('header'):
+                    section = s
 
-    return member
-
+    return member, section
 
 
 SLOT_MAPPING = {
@@ -165,6 +133,11 @@ class FunctionDeclaration:
     arguments: list[tuple[str, str|None]] = dataclasses.field(default_factory=list)
     result: str|None = None
     default: bool = False #for constructors only
+    is_abstract: bool = False
+    is_static: bool = False
+    is_virtual: bool = False
+    is_special: bool = False
+    ref_index: bool = False
 
     @property
     def documented(self):
@@ -241,7 +214,9 @@ def combine_constructors(sip_spec, sip_klass, dox_klass):
         ctor_decl = FunctionDeclaration()
 
         #Find the corresponding member node
-        dox_ctor = _find_dox_member_by_kind(dox_klass, 'function', lambda m: ctor_match(ctor, m))
+        dox_ctor, group = _find_dox_member(dox_klass,
+                                           kind='function',
+                                           predicate=lambda m: ctor_match(ctor, m))
 
         #Description for the overload
         tag, merged_description = merge_description(ctor.docstring, dox_ctor)
@@ -256,7 +231,7 @@ def combine_constructors(sip_spec, sip_klass, dox_klass):
         arg_sig = sip_struct.ctor_signature_as_doc(sip_spec, sip_klass, ctor)
         ctor_decl.signature = f'{klass_name}{arg_sig}'
         ctor_decl.default = ctor.is_default
-        ctor_decl_list.append(ctor_decl)
+        ctor_decl_list.append((ctor_decl, group))
 
     return ctor_decl_list
 
@@ -290,9 +265,15 @@ def combine_overload(sip_spec, sip_klass, overload, dox_klass):
         return True
 
     #Find the corresponding member node
-    dox_member = _find_dox_member_by_kind(dox_klass, 'function', overload_match)
+    dox_member, group = _find_dox_member(dox_klass,
+                                         kind='function',
+                                         predicate=overload_match)
 
     fct_decl = FunctionDeclaration(name=overload.py_name)
+    fct_decl.is_abstract = overload.is_abstract
+    fct_decl.is_static = overload.is_static
+    fct_decl.is_virtual = overload.is_virtual
+    fct_decl.is_special = overload.py_slot is not None
 
     #Description for the overload
     tag, overload_description = merge_description(overload.docstring, dox_member)
@@ -315,7 +296,7 @@ def combine_overload(sip_spec, sip_klass, overload, dox_klass):
     arg_sig = sip_struct.ovr_signature_as_doc(sip_spec, sip_klass, overload)
     fct_decl.signature = f'{overload.py_name}{arg_sig}'
 
-    return fct_decl
+    return fct_decl, group
 
 
 #==============================================================================
@@ -361,7 +342,7 @@ def combine_enum(sip_enum, dox_enum):
 def combine_class_enum(sip_enum, dox_klass):
     enum_cpp_name = sip_enum.fq_cpp_name.base_name
     enum_match = lambda m : m.child_text('name') == enum_cpp_name
-    dox_enum = _find_dox_member_by_kind(dox_klass, 'enum', enum_match)
+    dox_enum, _ = _find_dox_member(dox_klass, kind='enum', predicate=enum_match)
     return combine_enum(sip_enum, dox_enum)
 
 
@@ -433,8 +414,11 @@ def combine_variable(sip_spec, sip_var, dox_var):
 
 def combine_class_variable(sip_spec, sip_var, dox_klass):
     var_cpp_name = sip_var.fq_cpp_name.base_name
-    dox_var = _find_dox_member_by_kind(dox_klass, 'variable', lambda m: m.child_text('name') == var_cpp_name)
-    return combine_variable(sip_spec, sip_var, dox_var)
+    dox_var, group = _find_dox_member(dox_klass,
+                                      kind='variable',
+                                      predicate=lambda m: m.child_text('name') == var_cpp_name)
+    var_decl = combine_variable(sip_spec, sip_var, dox_var)
+    return var_decl, group
 
 
 def combine_class_variables(sip_spec, sip_klass, dox_klass):
@@ -448,3 +432,199 @@ def combine_class_variables(sip_spec, sip_klass, dox_klass):
 
     return var_decl_list
 
+
+#==============================================================================
+
+class MemberType(enum.Enum):
+    MULTI = enum.auto()
+    CLASS = enum.auto()
+    ENUM = enum.auto()
+    CTOR = enum.auto()
+    METH = enum.auto()
+    PROP = enum.auto()
+    CONST = enum.auto()
+    VAR = enum.auto()
+
+
+class _MemberDict(dict[MemberType, list[typing.Any]]):
+
+    def append(self, mtype, member):
+        if mtype not in self:
+            self[mtype] = [member]
+        else:
+            self[mtype].append(member)
+
+
+@dataclasses.dataclass
+class GroupDeclaration:
+    name: str|None
+    type_: MemberType
+    description: str|None = None
+    members: _MemberDict = dataclasses.field(default_factory=_MemberDict)
+
+
+@dataclasses.dataclass
+class ClassDeclaration:
+    name: str = ''
+    is_namespace: bool = False
+    is_abstract: bool = False
+    description: str|None = None
+    supers: list[str] = dataclasses.field(default_factory=list)
+    subclasses: list['ClassDeclaration'] = dataclasses.field(default_factory=list)
+    groups: dict[str,GroupDeclaration] = dataclasses.field(default_factory=dict)
+    members: _MemberDict = dataclasses.field(default_factory=_MemberDict)
+
+
+    def add_member_decl(self, member_decl, group, mtype=None):
+        if group:
+            name = group.child_text('header')
+            if name in self.groups:
+                group_decl = self.groups[name]
+                group_decl.members.append(mtype, member_decl)
+                if group_decl.type_ != MemberType.MULTI and group_decl.type_ != mtype:
+                    self.members[group_decl.type_].remove(group_decl)
+                    group_decl.type_ = MemberType.MULTI
+            else:
+                group_decl = GroupDeclaration(name, mtype)
+                group_decl.description = dox_struct.parse_dox_description(group.find_child('description'))
+                group_decl.type_ = mtype
+                group_decl.members.append(mtype, member_decl)
+                self.groups[name] = group_decl
+                self.members.append(mtype, group_decl)
+        else:
+            self.members.append(mtype, member_decl)
+
+
+def _find_matching_dox_class(domain, sip_klass, kind):
+    kinds = []
+    if kind in ('any', 'class_like'):
+        kinds.extend(('class', 'struct', 'union'))
+    if kind in ('any', 'namespace'):
+        kinds.append('namespace')
+
+    #Use the class C++ name, with the global scope stripped
+    klass_fq_cpp_name = sip_klass.iface_file.fq_cpp_name.cpp_stripped(-1)
+    dox_klass = dox_struct.get_dox_class(domain, klass_fq_cpp_name, kinds)
+    return dox_klass
+
+
+
+class _MemberFilter:
+
+    _MEMBER_FILTERS = frozenset(('', 'all', 'undoc', 'special', 'private'))
+
+    def __init__(self, filters):
+        filters = frozenset(filters)
+        if not filters.issubset(self._MEMBER_FILTERS):
+            raise ValueError('Member filters "%s" invalid' % ','.join(filters.difference(self._MEMBER_FILTERS)))
+
+        gen_all = 'all' in filters
+        self._gen_undoc = gen_all or 'undoc' in filters
+        self._gen_special = gen_all or 'special' in filters
+        self._gen_private = gen_all or 'private' in filters
+
+    def gen_sub_type(self, sub_type):
+        return self._gen_private or \
+               sub_type.py_name is None or \
+               not sub_type.py_name.name.startswith('_')
+
+    def gen_group(self, group):
+        return self._gen_private or not group.child_text('header').startswith('_')
+
+    def gen_constructor(self, ctor_decl):
+        return self._gen_undoc or ctor_decl.documented
+
+    def gen_method(self, fct_decl):
+        if fct_decl.name.startswith('__') and fct_decl.name.endswith('__'):
+            return self._gen_special and \
+                   (self._gen_undoc or fct_decl.documented)
+        else:
+            return (self._gen_private or not fct_decl.name.startswith('_')) and \
+                   (self._gen_undoc or fct_decl.documented)
+
+    def gen_property(self, prop_decl):
+        return (self._gen_private or not prop_decl.name.startswith('_')) and \
+               (self._gen_undoc or prop_decl.description is not None)
+
+    def gen_attribute(self, var_decl):
+        return (self._gen_private or not var_decl.name.startswith('_')) and \
+               (self._gen_undoc or var_decl.description is not None)
+
+
+def combine_class(sip_spec, domain, sip_klass, member_filters):
+    is_namespace = (sip_klass.class_key is None)
+
+    dox_klass = _find_matching_dox_class(domain,
+                                         sip_klass,
+                                         'namespace' if is_namespace else 'class_like')
+
+    decl = ClassDeclaration()
+    decl.name = sip_struct.get_scoped_py_name(sip_klass)
+    decl.is_namespace = is_namespace
+    decl.is_abstract = sip_klass.is_abstract
+    _, decl.description = merge_description(sip_klass.docstring, dox_klass)
+    decl.supers = sip_struct.render_superclasses(sip_spec, sip_klass)
+
+    if member_filters is None:
+        return decl
+
+    filt = _MemberFilter(member_filters)
+
+    #Combine the sub-classes
+    for k in sip_spec.classes:
+        if k.scope != sip_klass: continue
+        if not filt.gen_sub_type(k): continue
+        sc_decl = combine_class(sip_spec, domain, k, member_filters)
+        decl.subclasses.append(sc_decl)
+
+    #Combine the sub-enums
+    for e in sip_spec.enums:
+        if e.scope is not sip_klass: continue
+        if not filt.gen_sub_type(e): continue
+        _, group = _find_dox_member(dox_klass, name=e.py_name.name)
+        if group and not filt.gen_group(group): continue
+        enum_decl = combine_class_enum(e, dox_klass)
+        decl.add_member_decl(enum_decl, group, MemberType.ENUM)
+
+    #Combine the constructors
+    ctor_decl_list = combine_constructors(sip_spec, sip_klass, dox_klass)
+    ctor_all_defaults = all(c.default for c, _ in ctor_decl_list)
+    for ctor_decl, group in ctor_decl_list:
+        if ctor_all_defaults and not filt.gen_constructor(ctor_decl): continue
+        if group and not filt.gen_group(group): continue
+        decl.add_member_decl(ctor_decl, group, MemberType.CTOR)
+
+    #Combine the methods
+    #Tracks which group(s) the overloads are member of.
+    #If they are all in the same group, then the first one gets the ref index, otherwise none gets it
+    for sip_method in reversed(sip_klass.members):
+        c = sip_struct.SIP_Callable(sip_spec, sip_klass, sip_method)
+        first_overload = None
+        groups = set()
+        for overload in c.overloads:
+            fct_decl, group = combine_overload(sip_spec, sip_klass, overload, dox_klass)
+            if not filt.gen_method(fct_decl): continue
+            if group and not filt.gen_group(group): continue
+            group_name = group.child_text('header') if group else None
+            groups.add(group_name)
+            decl.add_member_decl(fct_decl, group, MemberType.METH)
+            if first_overload is None:
+                first_overload = fct_decl
+
+        if len(groups) == 1:
+            first_overload.ref_index = True
+
+    #Combine the properties, no grouping
+    for p in sip_klass.properties:
+        prop_decl = combine_property(sip_spec, sip_klass, p)
+        if not filt.gen_property(prop_decl): continue
+        decl.add_member_decl(ctor_decl, None, MemberType.PROP)
+
+    #Combine the variables
+    for var_decl, group in combine_class_variables(sip_spec, sip_klass, dox_klass):
+        if not filt.gen_attribute(var_decl): continue
+        if group and not filt.gen_group(group): continue
+        mtype = MemberType.CONST if var_decl.const else MemberType.VAR
+        decl.add_member_decl(var_decl, group, mtype)
+
+    return decl
