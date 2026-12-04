@@ -19,6 +19,8 @@ from . import combiner
 
 LOGGER = logging.getLogger('doxysip')
 
+INDENT = " " * 3
+
 
 def _yield_indented_lines(lines, indent):
     for line in lines:
@@ -159,63 +161,27 @@ class SIPModuleDirective(SphinxDirective, _SIPDirectiveMixin):
 
 class _AutoGenOptions:
 
-    CLASSLIKE_MEMBER_FILTERS = frozenset(('all', 'undoc', 'special', 'private'))
-
     OPTION_SPEC = {
         'members': directives.unchanged,
         'no-header': directives.flag,
         'no-doc': directives.flag,
     }
 
-    def __init__(self, options, filt_spec):
+    def __init__(self, options):
         self.gen_header = 'no-header' not in options
         self.gen_members = 'members' in options
         self.gen_doc = 'no-doc' not in options
 
         filt_opt = options.get('members', '')
         if filt_opt:
-            filt_set = frozenset(v.strip(' \n') for v in filt_opt.split(','))
-            if not filt_set.issubset(filt_spec):
-                raise ValueError('Member filters "%s" invalid' % ','.join(filt_opt.difference(filt_spec)))
+            self.member_filters = set(v.strip(' \n') for v in filt_opt.split(','))
         else:
-            filt_set = frozenset()
-
-        gen_all = 'all' in filt_set
-        self._gen_undoc = self.gen_members and (gen_all or 'undoc' in filt_set)
-        self._gen_special = self.gen_members and (gen_all or 'special' in filt_set)
-        self._gen_private = self.gen_members and (gen_all or 'private' in filt_set)
-
-    def gen_sub_type(self, sub_type):
-        return self._gen_private or \
-               sub_type.py_name is None or \
-               not sub_type.py_name.name.startswith('_')
-
-    def gen_constructor(self, ctor_decl):
-        return self._gen_undoc or ctor_decl.documented
-
-    def gen_method(self, fct_decl):
-        if fct_decl.name.startswith('__') and fct_decl.name.endswith('__'):
-            return self._gen_special and \
-                   (self._gen_undoc or fct_decl.documented)
-        else:
-            return (self._gen_private or not fct_decl.name.startswith('_')) and \
-                   (self._gen_undoc or fct_decl.documented)
-
-    def gen_property(self, prop_decl):
-        return (self._gen_private or not prop_decl.name.startswith('_')) and \
-               (self._gen_undoc or prop_decl.description is not None)
-
-    def gen_attribute(self, var_decl):
-        return (self._gen_private or not var_decl.name.startswith('_')) and \
-               (self._gen_undoc or var_decl.description is not None)
+            self.member_filters = set()
 
 
 class _SIPAutoGenDirectiveMixin(_SIPDirectiveMixin):
 
     has_content = True
-
-    sip_member_filters = frozenset()
-
 
     def init_autogen(self):
         source, lineno = self.get_source_info()
@@ -224,257 +190,263 @@ class _SIPAutoGenDirectiveMixin(_SIPDirectiveMixin):
         #Get the currently loaded SIP specification
         self._get_loaded_spec()
 
-        self.sip_options = _AutoGenOptions(self.options, self.sip_member_filters)
+        self.sip_options = _AutoGenOptions(self.options)
 
 
-    def _generate_class(self, sip_klass, dox_klass):
-        indent = ' ' * 3 if self.sip_options.gen_header else ''
+    def render_class(self, sip_klass):
+        klass_decl = combiner.combine_class(self.sip_spec,
+                                            self.env.domains['sip'],
+                                            sip_klass,
+                                            self.sip_options.member_filters)
+
+        return self._generate_class(klass_decl)
+
+
+    def _generate_class(self, klass_decl):
+        indent = INDENT if self.sip_options.gen_header else ''
         klass_lines = []
 
         if self.sip_options.gen_header:
-            klass_lines.extend(self._generate_class_header(sip_klass))
+            klass_lines.extend(self._yield_class_header(klass_decl))
 
         #Add the class description by combining the doxygen description and the SIP docstring
         if self.sip_options.gen_doc:
-            _, klass_description = combiner.merge_description(sip_klass.docstring, dox_klass)
-            if klass_description:
-                _add_lines_to_result(klass_description, klass_lines, indent)
+            if klass_decl.description:
+                _add_lines_to_result(klass_decl.description, klass_lines, indent)
                 klass_lines.append("")
 
         if not self.sip_options.gen_members:
             return klass_lines
 
-        #Add the sub-types
-        sub_classes = [ c for c in self.sip_spec.classes
-                        if c.scope == sip_klass and self.sip_options.gen_sub_type(c) ]
-        sub_enums = [ e for e in self.sip_spec.enums
-                      if e.scope == sip_klass and self.sip_options.gen_sub_type(e) ]
-
-        if sub_classes or sub_enums:
-            klass_lines.append(indent + "**Sub-types**:")
+        #Render the sub-classes
+        if klass_decl.subclasses:
+            klass_lines.append(f"{indent}**Sub-types**:")
             klass_lines.append("")
-
-            for sc in sub_classes:
-                subklass_fq_cpp_name = sc.iface_file.fq_cpp_name.cpp_stripped(-1)
-                dox_subklass = dox_struct.get_dox_class(self.env.domains['sip'],
-                                                        subklass_fq_cpp_name,
-                                                        ('class', 'struct', 'union'))
-                subklass_lines = self._generate_class(sc, dox_subklass)
+            for subklass_decl in klass_decl.subclasses:
+                subklass_lines = self._generate_class(subklass_decl)
                 subklass_lines.append("")
-                _add_lines_to_result(subklass_lines, klass_lines, indent + "   ")
+                _add_lines_to_result(subklass_lines, klass_lines, indent + INDENT)
 
-            #Add the enumerations
-            for se in sub_enums:
-                decl = combiner.combine_class_enum(se, dox_klass)
-                enum_lines = list(self._generate_enum(decl))
-                enum_lines.append("")
-                _add_lines_to_result(enum_lines, klass_lines, indent + "   ")
+        #Render the groups of members with heterogeneous types
+        for group in klass_decl.groups.values():
+            if group.type_ != combiner.MemberType.MULTI: continue
+            group_lines = self._generate_group(group)
+            _add_lines_to_result(group_lines, klass_lines, indent)
 
-        #Add the constructors
-        ctor_lines = list(self._generate_constructors(sip_klass, dox_klass, True))
-        _add_lines_to_result(ctor_lines, klass_lines, indent)
-
-        #Add the methods
-        method_lines = list(self._generate_methods(sip_klass, dox_klass))
-        _add_lines_to_result(method_lines, klass_lines, indent)
-
-        #Add the properties
-        property_lines = list(self._generate_properties(sip_klass))
-        _add_lines_to_result(property_lines, klass_lines, indent)
-
-        #Add the variables
-        var_lines = list(self._generate_class_attributes(sip_klass, dox_klass))
-        _add_lines_to_result(var_lines, klass_lines, indent)
+        #Render the members
+        member_lines = list(self._generate_members(klass_decl.members, True))
+        _add_lines_to_result(member_lines, klass_lines, indent)
 
         return klass_lines
 
 
-    def _generate_class_header(self, sip_klass):
-        klass_scoped_py_name = sip_struct.get_scoped_py_name(sip_klass)
-        yield f".. py:class:: {klass_scoped_py_name}"
+    def _generate_members(self, members, gen_headers):
+        lines = []
+        indent = INDENT if gen_headers else ""
 
-        if sip_klass.is_abstract:
-            yield "   :abstract:"
+        sub_enums = members.get(combiner.MemberType.ENUM, [])
+        if sub_enums and gen_headers:
+            lines.extend(("**Enumerations**:", ""))
+        for decl in sub_enums:
+            if isinstance(decl, combiner.GroupDeclaration):
+                enum_lines = self._generate_group(decl)
+            else:
+                enum_lines = list(self._yield_enum(decl))
+            _add_lines_to_result(enum_lines, lines, indent)
+
+        #Add the constructors
+        ctors = members.get(combiner.MemberType.CTOR, [])
+        if ctors and gen_headers:
+            lines.extend(("**Constructors**:", ""))
+        for decl in ctors:
+            if isinstance(decl, combiner.GroupDeclaration):
+                ctor_lines = self._generate_group(decl)
+            else:
+                ctor_lines = list(self._yield_constructor(decl))
+            _add_lines_to_result(ctor_lines, lines, indent)
+
+        #Add the methods
+        methods = members.get(combiner.MemberType.METH, [])
+        if methods and gen_headers:
+            lines.extend(("**Methods**:", ""))
+        for decl in methods:
+            if isinstance(decl, combiner.GroupDeclaration):
+                method_lines = self._generate_group(decl)
+            else:
+                method_lines = list(self._yield_method(decl, "", not decl.ref_index))
+            _add_lines_to_result(method_lines, lines, indent)
+
+        #Add the properties
+        props = members.get(combiner.MemberType.PROP, [])
+        if props and gen_headers:
+            lines.extend(("**Properties**:", ""))
+        for decl in props:
+            property_lines = list(self._yield_property(decl))
+            _add_lines_to_result(property_lines, lines, indent)
+
+        #Add the constants
+        vars_const = members.get(combiner.MemberType.CONST, [])
+        if vars_const and gen_headers:
+            lines.extend(("**Constants**:", ""))
+        for decl in vars_const:
+            if isinstance(decl, combiner.GroupDeclaration):
+                var_lines = self._generate_group(decl)
+            else:
+                var_lines = list(self._yield_variable(decl))
+            _add_lines_to_result(var_lines, lines, indent)
+
+        #Add the variables
+        vars_noconst = members.get(combiner.MemberType.VAR, [])
+        if vars_noconst and gen_headers:
+            lines.extend(("**Variables**:", ""))
+        for decl in vars_noconst:
+            if isinstance(decl, combiner.GroupDeclaration):
+                var_lines = self._generate_group(decl)
+            else:
+                var_lines = list(self._yield_variable(decl))
+            _add_lines_to_result(var_lines, lines, indent)
+
+        return lines
+
+
+    def _yield_class_header(self, decl):
+        yield f".. py:class:: {decl.name}"
+        if decl.is_abstract:
+            yield f"{INDENT}:abstract:"
         yield ""
 
-        supers = sip_struct.render_superclasses(self.sip_spec, sip_klass)
-        if supers:
-            yield "   **inherits** " + " , ".join(f":py:class:`{sc}`" for sc in supers)
+        if decl.supers:
+            yield f"{INDENT}**inherits** " + " , ".join(f":py:class:`{sc}`" for sc in decl.supers)
             yield ""
 
 
-    def _generate_enum(self, decl):
+    def _generate_group(self, group):
+        lines = [f"**{group.name}**:", ""]
+
+        if group.description:
+            _add_lines_to_result(group.description, lines, INDENT)
+            lines.append("")
+
+        gen_headers = (group.type_ == combiner.MemberType.MULTI)
+        member_lines = list(self._generate_members(group.members, gen_headers))
+        _add_lines_to_result(member_lines, lines, INDENT)
+
+        lines.append("")
+
+        return lines
+
+
+    def _yield_enum(self, decl):
         yield ".. py:class:: " + decl.signature
         yield ""
         if decl.description:
-            yield from _yield_indented_lines(decl.description, "   ")
+            yield from _yield_indented_lines(decl.description, INDENT)
             yield ""
-        yield "   **Enumeration values:**"
+        yield f"{INDENT}**Enumeration values:**"
         yield ""
         for name, desc in decl.members:
-            yield "   .. py:attribute:: " + name
+            yield f"{INDENT}.. py:attribute:: " + name
             yield ""
             if desc is not None:
-                yield from _yield_indented_lines(desc, "      ")
+                yield from _yield_indented_lines(desc, INDENT * 2)
                 yield ""
 
 
-    def _generate_constructors(self, sip_klass, dox_klass, klass_gen):
-        ctor_decl_list = combiner.combine_constructors(self.sip_spec, sip_klass, dox_klass)
+    def render_constructors(self, sip_klass, dox_klass):
+        lines = []
+        for ctor_decl, _ in combiner.combine_constructors(self.sip_spec, sip_klass, dox_klass):
+            lines.extend(self._yield_constructor(ctor_decl))
+        return lines
 
-        all_defaults = all(c.default for c in ctor_decl_list)
 
-        first = klass_gen
-        indent = " " * 3 if klass_gen else ""
-        for ctor_decl in ctor_decl_list:
+    def _yield_constructor(self, ctor_decl):
+        yield f".. sip:method:: {ctor_decl.signature}"
+        yield f"{INDENT}:_autogen:"
+        yield f"{INDENT}:no-index:"
+        yield ""
 
-            if klass_gen and all_defaults and not self.sip_options.gen_constructor(ctor_decl):
-                continue
-
-            if first:
-                first = False
-                yield "**Constructors**:"
-                yield ""
-
-            yield indent + ".. sip:method:: " + ctor_decl.signature
-            yield indent + "   :_autogen:"
-            yield indent + "   :no-index:"
+        if ctor_decl.description:
+            yield from _yield_indented_lines(ctor_decl.description, INDENT)
             yield ""
 
-            if ctor_decl.description:
-                yield from _yield_indented_lines(ctor_decl.description, indent + "   ")
-                yield ""
-
-            for arg_name, arg_desc in ctor_decl.arguments:
-                param_line = f"{indent}   :param {arg_name}:"
-                if arg_desc:
-                    param_line += f" {arg_desc}"
-                yield param_line
-            yield ""
+        for arg_name, arg_desc in ctor_decl.arguments:
+            param_line = f"{INDENT}:param {arg_name}:"
+            if arg_desc:
+                param_line += f" {arg_desc}"
+            yield param_line
+        yield ""
 
 
-    def _generate_methods(self, sip_klass, dox_klass):
+    def render_method(self, sip_klass, dox_klass, sip_member):
         first = True
-        for sip_member in reversed(sip_klass.members):
-            member = sip_struct.SIP_Callable(self.sip_spec, sip_klass, sip_member)
-            member_lines = list(self._generate_method(sip_klass, dox_klass, member, True))
-            if member_lines:
-                if first:
-                    first = False
-                    yield "**Methods**:"
-                    yield ""
-
-                yield from member_lines
-
-
-    def _generate_method(self, sip_klass, dox_klass, sip_member, klass_gen):
-        indent = " " * 3 if klass_gen else ""
-        first = True
+        lines = []
         for overload in sip_member.overloads:
-            fct_decl = combiner.combine_overload(self.sip_spec, overload, dox_klass)
+            fct_decl, _ = combiner.combine_overload(self.sip_spec, overload, dox_klass)
+            sig_prefix = sip_struct.get_scoped_py_name(sip_klass) + '.'
+            ovr_lines = list(self._yield_method(fct_decl, sig_prefix, not first))
+            _add_lines_to_result(ovr_lines, lines, '')
+            first = False
 
-            if klass_gen and not self.sip_options.gen_method(fct_decl): continue
+        return lines
 
-            sig_prefix = "" if klass_gen else sip_struct.get_scoped_py_name(sip_klass) + '.'
-            yield f"{indent}.. sip:method:: {sig_prefix}{fct_decl.signature}"
-            yield indent + "   :_autogen:"
 
-            if first:
-                first = False
-            else:
-                yield indent + "   :no-index:"
+    def _yield_method(self, fct_decl, sig_prefix, no_index):
+            yield f".. sip:method:: {sig_prefix}{fct_decl.signature}"
+            yield f"{INDENT}:_autogen:"
+            if no_index:
+                yield f"{INDENT}:no-index:"
 
             qualifiers = []
-            if overload.is_static:
+            if fct_decl.is_static:
                 qualifiers.append('static')
-            if overload.is_virtual:
+            if fct_decl.is_virtual:
                 qualifiers.append('virtual')
-            if overload.is_abstract:
+            if fct_decl.is_abstract:
                 qualifiers.append('abstract')
             if qualifiers:
-                yield indent + "   :_qualifiers: " + ','.join(qualifiers)
-
+                yield f"{INDENT}:_qualifiers: " + ','.join(qualifiers)
             yield ""
 
             if fct_decl.description:
-                yield from _yield_indented_lines(fct_decl.description, indent + "   ")
+                yield from _yield_indented_lines(fct_decl.description, INDENT)
                 yield ""
 
             for arg_name, arg_desc in fct_decl.arguments:
-                param_line = f"{indent}   :param {arg_name}:"
+                param_line = f"{INDENT}:param {arg_name}:"
                 if arg_desc is not None:
                     param_line += " " + arg_desc
-                if arg_desc or not overload.py_slot:
+                if arg_desc or not fct_decl.is_special:
                     yield param_line
 
             if fct_decl.result:
-                yield indent + "   :return: " + fct_decl.result
+                yield f"{INDENT}:return: {fct_decl.result}"
 
             yield ""
 
 
-    def _generate_properties(self, sip_klass):
-        first = True
-        for p in sip_klass.properties:
-            prop_decl = combiner.combine_property(self.sip_spec, sip_klass, p)
-
-            if not self.sip_options.gen_property(prop_decl): continue
-
-            if first:
-                first = False
-                yield "**Properties**:"
-                yield ""
-
-            yield from self._generate_property(sip_klass, prop_decl)
-
-
-    def _generate_property(self, sip_klass, prop_decl):
+    def _yield_property(self, prop_decl):
         yield f".. py:property:: {prop_decl.name}"
         if prop_decl.type:
-            yield f"   :type: {prop_decl.type}"
+            yield f"{INDENT}:type: {prop_decl.type}"
         yield ""
         if prop_decl.description:
-            yield from _yield_indented_lines(prop_decl.description, "   ")
+            yield from _yield_indented_lines(prop_decl.description, INDENT)
             yield ""
 
 
-    def _generate_class_attributes(self, sip_klass, dox_klass):
-        klass_vars_decl = combiner.combine_class_variables(self.sip_spec, sip_klass, dox_klass)
-
-        indent = " " * 3
-        dindent = indent * 2
-
-        def yield_var(v):
-            yield indent + ".. sip:variable:: " + var_decl.name
-            yield dindent + ":_autogen:"
-            yield dindent + ":_type: " + var_decl.type_
-            if not v.const and v.qualifiers:
-                yield dindent + ":_qualifiers: " + ','.join(v.qualifiers)
-            yield ""
-            if var_decl.description:
-                yield from _yield_indented_lines(var_decl.description, dindent)
-                yield ""
-
-        first = True
-        for var_decl in filter((lambda v: v.const and self.sip_options.gen_attribute(v)), klass_vars_decl):
-            if first:
-                first = False
-                yield "**Constants**:"
-                yield ""
-
-            yield from yield_var(var_decl)
+    def _yield_variable(self, var_decl):
+        yield f".. sip:variable:: {var_decl.name}"
+        yield f"{INDENT}:_autogen:"
+        yield f"{INDENT}:_type: {var_decl.type_}"
+        if not var_decl.const and var_decl.qualifiers:
+            yield f"{INDENT}:_qualifiers: " + ','.join(var_decl.qualifiers)
+        yield ""
+        if var_decl.description:
+            yield from _yield_indented_lines(var_decl.description, INDENT)
             yield ""
 
-        first = True
-        for var_decl in filter((lambda v: not v.const and self.sip_options.gen_attribute(v)), klass_vars_decl):
-            if first:
-                first = False
-                yield "**Variables**:"
-                yield ""
 
-            yield from yield_var(var_decl)
-            yield ""
-
+#==============================================================================
 
 class SIPClassDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
     '''Directive to document a class.
@@ -483,7 +455,6 @@ class SIPClassDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
     required_arguments = 1
     has_content = True
     option_spec = _AutoGenOptions.OPTION_SPEC
-    sip_member_filters = _AutoGenOptions.CLASSLIKE_MEMBER_FILTERS
 
     def run(self):
         self.init_autogen()
@@ -495,11 +466,9 @@ class SIPClassDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
         if sip_klass is None or sip_klass.class_key is None:
             return self._generate_error(f'No class {klass_name} in SIP spec')
 
-        dox_klass = self._find_matching_dox_class(sip_klass, 'class_like')
+        klass_lines = self.render_class(sip_klass)
 
-        klass_lines = self._generate_class(sip_klass, dox_klass)
-
-        _add_lines_to_result(self.content.data, klass_lines, "   ")
+        _add_lines_to_result(self.content.data, klass_lines, INDENT)
 
         return _parse_generated_content(self.state, klass_lines)
 
@@ -514,7 +483,6 @@ class SIPNamespaceDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
     required_arguments = 1
     has_content = True
     option_spec = _AutoGenOptions.OPTION_SPEC
-    sip_member_filters = _AutoGenOptions.CLASSLIKE_MEMBER_FILTERS
 
     def run(self):
         self.init_autogen()
@@ -525,11 +493,9 @@ class SIPNamespaceDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
         if sip_NS is None or sip_NS.class_key is not None:
             return self._generate_error(f'No namespace {ns_name} in SIP spec')
 
-        dox_NS = self._find_matching_dox_class(sip_NS, 'namespace')
+        lines = self.render_class(sip_NS)
 
-        lines = self._generate_class(sip_NS, dox_NS)
-
-        _add_lines_to_result(self.content.data, lines, "   ")
+        _add_lines_to_result(self.content.data, lines, INDENT)
 
         nodes = _parse_generated_content(self.state, lines)
 
@@ -561,9 +527,9 @@ class SIPEnumDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
         enum_fq_cpp_name = sip_enum.fq_cpp_name.cpp_stripped(-1)
         dox_enum = dox_struct.get_dox_enum(self.env.domains['sip'], enum_fq_cpp_name)
         decl = combiner.combine_enum(sip_enum, dox_enum)
-        enum_lines = list(self._generate_enum(decl))
+        enum_lines = list(self._yield_enum(decl))
 
-        _add_lines_to_result(self.content.data, enum_lines, "   ")
+        _add_lines_to_result(self.content.data, enum_lines, INDENT)
 
         nodes = _parse_generated_content(self.state, enum_lines)
 
@@ -589,7 +555,7 @@ class SIPPropertyDirective(SphinxDirective, _SIPAutoGenDirectiveMixin):
 
         lines = list(self._generate_property(sip_klass, sip_prop))
 
-        _add_lines_to_result(self.content.data, lines, "   ")
+        _add_lines_to_result(self.content.data, lines, INDENT)
 
         nodes = _parse_generated_content(self.state, lines)
 
@@ -625,10 +591,10 @@ class SIPMethodDirective(PyMethod, _SIPAutoGenDirectiveMixin):
             dox_klass = self._find_matching_dox_class(sip_finding[1], 'class_like')
 
             if sip_finding[0]: #constructor
-                lines = list(self._generate_constructors(sip_finding[1], dox_klass, False))
+                lines = list(self.render_constructors(sip_finding[1], dox_klass))
             else: #regular method
                 member = sip_struct.SIP_Callable(self.sip_spec, sip_finding[1], sip_finding[2])
-                lines = list(self._generate_method(sip_finding[1], dox_klass, member, False))
+                lines = list(self.render_method(sip_finding[1], dox_klass, member))
 
             _add_lines_to_result(self.content.data, lines, "   ")
             nodes = _parse_generated_content(self.state, lines)
