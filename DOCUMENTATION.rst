@@ -5,7 +5,7 @@ Documentation
 Getting Started
 ---------------
 
-This how-to assumes we have a C++ code documented with Doxygen and a SIP project with
+This how-to guide assumes we have a C++ code documented with Doxygen and a SIP project with
 specification files (`.sip`) to bind this C++ code in Python.
 Doxygen must be configured to produce XML output.
 
@@ -65,14 +65,14 @@ Tag values:
 
 * `prepend` : the C++ description is added before the docstring content.
 * `append` : the C++ description is added after the docstring content.
-* `discard` (default) : the C++ data is discarded.
+* `discard` (default) : the C++ description is discarded.
 
 Notes:
 
 - In the case of functions and methods, the arguments and result descriptions in C++ data (from
-  \\param or \\return tags) are kept if no tag is present, and is always placed after the
+  \\param or \\return tags) are kept if no tag is present, and are always placed after the
   function description, regardless of the tag value.
-- The docstring is processes as regular reStructuredText content so markup can be used.
+- The docstring is processed as regular reStructuredText content so markup may be used.
 
 
 Directives
@@ -96,12 +96,12 @@ This directive inserts the content of the current module docstring.
 `..sip:class:: [name]`
 **********************
 
-This directive inserts the description for the class defined in the current module.
+This directive inserts the description for a class defined in the current module.
 
 Options:
    
    `:members`: [filters]
-      Insert the documentation of the class members : sub-classes, methods, attributes, etc.
+      Inserts the documentation of the class members : sub-classes, methods, attributes, etc.
        
       [filters] defines the filtering rules for displaying members. See the dedicated section below.
 
@@ -157,10 +157,10 @@ as a constant global variable.
 **macro_name** (optional): C++ macro name, if different from the Python variable name.
 
 
-Member filtering
+Members filtering
 ----------------
 
-By defaults, the ``:member:`` option will display class/namespace members that are
+By defaults, the ``:members:`` option will display class/namespace members that are
 *public* and documented (either in Doxygen or in SIP docstrings).
 To add other members, filtering flags must be added as::
 
@@ -186,9 +186,49 @@ A special filtering rule applies to constructors when displayed as part of a sip
    By default, SIP generates automatically *default* constructors for each class, where possible:
    the no-argument constructor (``Class()``) and the copy constructor
    (C++: ``Class(const Class&)``, Python: ``Class(a0: Class)``).
-   
+
    If the class has only *default* constructors, then they are only displayed if they are documented
    (or the ``undoc`` flag is specified).
-   
+
    If the class has any *non-default* constructors, then all constructors are displayed, whether they're
    documented or not.
+
+
+Variables : Regular / Constant / Readonly
+----------------------------------------
+
+Doxy-SIP makes a distinction between *constant* variables, *read-only* variables and *regular* variables,
+using the following logic:
+
+.. list-table::
+    :header-rows: 1
+
+    * - Const type (C++)
+      - Static or global (C++)
+      - /NoSetter/ or no %SetCode (SIP)
+      - Category
+
+    * - No
+      - Don't care
+      - No
+      - Regular
+
+    * - No
+      - Don't care
+      - Yes
+      - Read-only
+
+    * - Yes
+      - No
+      - Don't care
+      - Read-only
+
+    * - Yes
+      - Yes
+      - Don't care
+      - Constant
+
+In class members, constant variables are listed separately under a **Constants** header.
+
+
+
